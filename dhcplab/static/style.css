@@ -137,6 +137,52 @@ button.mini { padding: 4px 9px; font-size: 12px; }
 .hint { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
 .actions.wide { flex-wrap: wrap; }
 
+/* drill speed switch */
+.speed-block {
+  border: 1px solid #2c4f76;
+  background: linear-gradient(180deg, #14263a, #121d2c);
+  border-radius: 9px;
+  padding: 12px 14px;
+}
+.speed-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.speed-head h2 { margin: 0; }
+.lab-clock {
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 12.5px;
+  color: #9be6c4;
+  background: #0f2a20;
+  border: 1px solid #1f5c44;
+  border-radius: 999px;
+  padding: 3px 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.speed-switch { display: flex; gap: 8px; margin-top: 11px; }
+.speed-btn {
+  flex: 1;
+  padding: 9px 0;
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.speed-btn:hover:not(:disabled) { background: #222c3b; color: var(--text); }
+.speed-btn.active {
+  background: #1d5fa8;
+  border-color: #2a76c9;
+  color: #eaf4ff;
+  box-shadow: 0 0 0 3px #16334b;
+}
+.speed-btn:disabled { opacity: .6; cursor: wait; }
+.speed-block .hint { line-height: 1.55; }
+td.remaining.urgent { color: var(--timeout); font-weight: 700; }
+
+.event-list li.kind-speed { background: #10202f; }
+.event-list li.kind-speed .k { color: var(--accent); border-color: #2c4f76; }
+
 .delay-grid { display: grid; gap: 10px; }
 .delay-row {
   display: grid;

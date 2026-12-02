@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import datetime
+import heapq
 import ipaddress
 import random
 import threading
@@ -34,9 +34,82 @@ MAX_DELAY_MS = 10000
 MAX_EVENTS = 1200
 MAX_TXNS = 400
 
+# The web console offers exactly these drill rates.  Every timing value in
+# the lab (request timeout, upstream answer delay, countdown, latency and
+# event timestamps) is measured in *lab milliseconds* on DrillClock.
+SPEEDS = (1, 2, 4)
+DEFAULT_SPEED = 1
+
 
 class ConfigError(ValueError):
     """Raised when the lab configuration is inconsistent."""
+
+
+def format_lab_clock(ms: float | int) -> str:
+    """Format a lab-clock offset (ms since the current round started).
+
+    The drill clock is elapsed lab time, so at 4x speed one real second
+    advances this label by four seconds; completed records keep the value
+    they were stamped with.
+    """
+    total = max(0, int(ms))
+    hours, rem = divmod(total, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    seconds, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
+
+
+class DrillClock:
+    """Continuous virtual lab clock measured in lab milliseconds.
+
+    Lab time advances at ``speed`` times real monotonic time.  Switching the
+    rate samples the current lab instant and re-anchors the real-time origin,
+    so the clock never jumps: reservations store an absolute *lab* due
+    moment and keep it across rate changes, while the real wait until that
+    moment is divided by the new speed.
+    """
+
+    def __init__(self, speed: int = DEFAULT_SPEED):
+        self._speed = speed
+        self._lab_ms = 0.0
+        self._anchor = time.monotonic()
+
+    @property
+    def speed(self) -> int:
+        return self._speed
+
+    def now_ms_float(self) -> float:
+        return self._lab_ms + (time.monotonic() - self._anchor) * 1000.0 * self._speed
+
+    def now_ms(self) -> int:
+        return int(self.now_ms_float())
+
+    def set_speed(self, speed: int) -> None:
+        # Freeze accumulated lab time at the switch instant.  The anchor
+        # reset is what makes the new rate apply only to future advance.
+        self._lab_ms = self.now_ms_float()
+        self._anchor = time.monotonic()
+        self._speed = speed
+
+    def reset(self, speed: int = DEFAULT_SPEED) -> None:
+        self._speed = speed
+        self._lab_ms = 0.0
+        self._anchor = time.monotonic()
+
+
+@dataclass(eq=False)
+class LabTimer:
+    """A reservation due at an absolute lab-clock moment."""
+
+    seq: int
+    due_lab_ms: float
+    callback: Callable[..., None]
+    args: tuple[Any, ...]
+    epoch: int
+    cancelled: bool = False
+
+    def __lt__(self, other: "LabTimer") -> bool:
+        return (self.due_lab_ms, self.seq) < (other.due_lab_ms, other.seq)
 
 
 @dataclass
@@ -174,14 +247,6 @@ def parse_xid(value: Any) -> int:
     return xid
 
 
-def _now_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def _clock() -> str:
-    return datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
-
-
 class Engine:
     def __init__(self, config: dict[str, Any]):
         self._config = copy.deepcopy(config)
@@ -210,7 +275,13 @@ class Engine:
         self.txns: dict[str, dict[str, Any]] = {}
         self.pending: dict[tuple[str, tuple[int, bytes]], str] = {}
         self.by_key: dict[tuple[str, tuple[int, bytes]], str] = {}
-        self._timers: set[asyncio.TimerHandle] = set()
+        # All waiting (transaction timeouts and the upstream's scheduled
+        # OFFER) lives on the continuous lab clock as absolute lab moments.
+        self.clock = DrillClock(DEFAULT_SPEED)
+        self._timer_heap: list[LabTimer] = []
+        self._timers: set[LabTimer] = set()
+        self._tick_handle: asyncio.TimerHandle | None = None
+        self._timer_seq = 0
         self._seq = 0
         self._batch_no = 0
         self._txn_no = 0
@@ -409,9 +480,13 @@ class Engine:
         )
 
     async def _async_stop(self) -> None:
-        for handle in list(self._timers):
-            handle.cancel()
+        if self._tick_handle is not None:
+            self._tick_handle.cancel()
+            self._tick_handle = None
+        for timer in list(self._timers):
+            timer.cancelled = True
         self._timers.clear()
+        self._timer_heap.clear()
         for net in self.networks.values():
             for attr in ("relay_transport", "client_transport"):
                 transport = getattr(net, attr)
@@ -452,6 +527,9 @@ class Engine:
     def set_delay(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._call(self._set_delay(payload))
 
+    def set_speed(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._call(self._set_speed(payload))
+
     def reset(self) -> dict[str, Any]:
         return self._call(self._reset())
 
@@ -467,10 +545,11 @@ class Engine:
         upstream: ServerRuntime | None = None,
     ) -> None:
         self._seq += 1
+        lab_ms = self.clock.now_ms()
         event = {
             "seq": self._seq,
-            "ts_ms": _now_ms(),
-            "clock": _clock(),
+            "ts_ms": lab_ms,
+            "clock": format_lab_clock(lab_ms),
             "kind": kind,
             "level": level,
             "message": message,
@@ -486,26 +565,75 @@ class Engine:
         if len(self.events) > MAX_EVENTS:
             del self.events[: len(self.events) - MAX_EVENTS]
 
-    def _schedule(self, delay_ms: float, callback: Callable[..., None], *args: Any) -> Any:
+    def _lab_now(self) -> int:
+        """Current drill-clock instant in lab milliseconds."""
+        return self.clock.now_ms()
+
+    def _schedule(self, delay_lab_ms: float, callback: Callable[..., None], *args: Any) -> LabTimer:
+        """Schedule ``callback`` after ``delay_lab_ms`` of drill time.
+
+        The reservation stores an absolute lab due moment in a heap driven
+        by ``_tick``.  Rate changes re-arm the single ticker at the new
+        real rate but never rewrite the stored lab due, so an in-flight
+        reservation's drill expiry is untouched.
+        """
         assert self.loop is not None
-        holder: dict[str, Any] = {}
+        self._timer_seq += 1
+        timer = LabTimer(
+            seq=self._timer_seq,
+            due_lab_ms=self.clock.now_ms_float() + max(0.0, float(delay_lab_ms)),
+            callback=callback,
+            args=args,
+            epoch=self.epoch,
+        )
+        heapq.heappush(self._timer_heap, timer)
+        self._timers.add(timer)
+        self._arm_ticker()
+        return timer
 
-        def runner() -> None:
-            handle = holder.get("handle")
-            if handle is not None:
-                self._timers.discard(handle)
-            callback(*args)
-
-        handle = self.loop.call_later(max(0.0, delay_ms / 1000.0), runner)
-        holder["handle"] = handle
-        self._timers.add(handle)
-        return handle
-
-    def _cancel(self, handle: Any | None) -> None:
+    def _cancel(self, handle: LabTimer | None) -> None:
         if handle is None:
             return
-        handle.cancel()
+        # Marked cancelled; the heap entry is skipped when it comes due.
+        handle.cancelled = True
         self._timers.discard(handle)
+
+    def _arm_ticker(self) -> None:
+        """Arm the next heap wake-up, converting lab wait into real wait."""
+        if self.loop is None:
+            return
+        if self._tick_handle is not None:
+            self._tick_handle.cancel()
+            self._tick_handle = None
+        if not self._timer_heap:
+            return
+        head = self._timer_heap[0]
+        wait_lab_ms = max(0.0, head.due_lab_ms - self.clock.now_ms_float())
+        wait_real_seconds = max(0.001, wait_lab_ms / max(1, self.clock.speed) / 1000.0)
+        self._tick_handle = self.loop.call_later(wait_real_seconds, self._tick)
+
+    def _tick(self) -> None:
+        self._tick_handle = None
+        lab_now = self.clock.now_ms_float()
+        fired: list[LabTimer] = []
+        while self._timer_heap and self._timer_heap[0].due_lab_ms <= lab_now:
+            timer = heapq.heappop(self._timer_heap)
+            self._timers.discard(timer)
+            if timer.cancelled or timer.epoch != self.epoch:
+                continue
+            fired.append(timer)
+        # Run callbacks outside the heap mutation loop; callbacks may
+        # schedule fresh reservations.
+        for timer in fired:
+            try:
+                timer.callback(*timer.args)
+            except Exception:  # noqa: BLE001 - the console must survive a timer error
+                import logging
+
+                logging.getLogger("dhcplab.engine").exception(
+                    "lab timer callback %r failed", timer.callback
+                )
+        self._arm_ticker()
 
     # ---------------------------------------------------------------- submit
     async def _submit(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -556,7 +684,7 @@ class Engine:
 
         self._batch_no += 1
         batch = f"B{self._batch_no}"
-        created = _now_ms()
+        created = self._lab_now()
         created_ids: list[str] = []
         for net in nets:
             self._txn_no += 1
@@ -676,7 +804,7 @@ class Engine:
             self._emit("relay_drop", "warn", f"上游 {upstream.label} 不可用", network=net, txn=txn)
             return
         txn["client_addr"] = addr
-        txn["relay_seen_ms"] = _now_ms()
+        txn["relay_seen_ms"] = self._lab_now()
         forwarded = dhcp.encode_discover(
             xid=msg.xid,
             chaddr=msg.chaddr,
@@ -851,7 +979,7 @@ class Engine:
         if txn["client_addr"] is None:
             self._emit("relay_drop", "warn", f"{net.label} 中转缺少客户端地址，无法回送", network=net, txn=txn)
             return
-        txn["relay_replied_ms"] = _now_ms()
+        txn["relay_replied_ms"] = self._lab_now()
         assert net.client_transport is not None
         net.client_transport.sendto(data, txn["client_addr"])
         self._emit(
@@ -880,7 +1008,7 @@ class Engine:
             self._late_drop(net, txn, "事务已结束", sender="中转", offer_ip=msg.yiaddr)
             return
         upstream = self.upstreams[txn["upstream_id"]]
-        received = _now_ms()
+        received = self._lab_now()
         yiaddr = msg.yiaddr
         try:
             subnet_ok = ipaddress.IPv4Address(yiaddr) in ipaddress.ip_network(net.subnet)
@@ -950,7 +1078,7 @@ class Engine:
         net = self.networks[txn["network"]]
         key = (txn["xid"], txn["cid_bytes"])
         txn["state"] = "timeout"
-        txn["completed_ms"] = _now_ms()
+        txn["completed_ms"] = self._lab_now()
         self.pending.pop((net.id, key), None)
         net.stats["timed_out"] += 1
         self._emit(
@@ -976,7 +1104,7 @@ class Engine:
         state = txn["state"] if txn else "未知"
         since = ""
         if txn and txn.get("completed_ms"):
-            since = f"，该事务已{('完成' if state == 'offered' else '超时')} {_now_ms() - txn['completed_ms']}ms"
+            since = f"，该事务已{('完成' if state == 'offered' else '超时')} {self._lab_now() - txn['completed_ms']}ms"
         detail = f"，OFFER 地址 {offer_ip}" if offer_ip else ""
         self._emit(
             "late_drop",
@@ -1049,11 +1177,48 @@ class Engine:
         )
         return {"upstream": uid, "delay_ms": delay}
 
+    async def _set_speed(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        raw_speed = payload.get("speed")
+        if isinstance(raw_speed, bool) or raw_speed not in SPEEDS:
+            raise ValueError(f"倍速只支持 {', '.join(str(s) for s in SPEEDS)}")
+        speed = int(raw_speed)
+        old = self.clock.speed
+        lab_now = self.clock.now_ms()
+        if speed == old:
+            return {"speed": speed, "changed": False, "lab_now_ms": lab_now}
+        # Continuous clock switch: lab due moments of every existing
+        # reservation are preserved; only the real-time conversion changes.
+        self.clock.set_speed(speed)
+        self._arm_ticker()
+        self._emit(
+            "speed",
+            "switch",
+            f"演练倍速切换：{old}× → {speed}×。演练时钟连续走时，在途事务的超时时刻与"
+            "上游已预约 OFFER 的演练到期时刻均不变，剩余实际等待按 "
+            f"{speed}× 调整；配置的超时 {self.default_timeout_ms}ms 与各上游应答延迟毫秒值不变",
+        )
+        return {
+            "speed": speed,
+            "changed": True,
+            "lab_now_ms": self.clock.now_ms(),
+            "clock_label": format_lab_clock(self.clock.now_ms()),
+        }
+
     async def _reset(self) -> dict[str, Any]:
         self.epoch += 1
-        for handle in list(self._timers):
-            handle.cancel()
+        if self._tick_handle is not None:
+            self._tick_handle.cancel()
+            self._tick_handle = None
+        # Drop every reservation from the previous round: the heap is cleared
+        # and the epoch bump makes any stale callback a no-op as well.
+        for timer in list(self._timers):
+            timer.cancelled = True
         self._timers.clear()
+        self._timer_heap.clear()
+        # A new round starts at 1x with the drill clock back at zero.
+        self.clock.reset(DEFAULT_SPEED)
         self.txns.clear()
         self.pending.clear()
         self.by_key.clear()
@@ -1071,12 +1236,18 @@ class Engine:
             server.delay_ms = server.initial_delay_ms
             for key in server.stats:
                 server.stats[key] = 0
-        self._emit("reset", "info", "演练状态已重置：事务、事件、租约、路由与延迟均恢复初始值")
-        return {"ok": True}
+        self._emit(
+            "reset",
+            "info",
+            "演练状态已重置：事务、事件、租约、路由与延迟均恢复初始值；倍速恢复 1×、"
+            "演练时钟归零，上一轮已预约的超时与 OFFER 全部取消、不会再触发",
+        )
+        self._arm_ticker()
+        return {"ok": True, "speed": DEFAULT_SPEED, "lab_now_ms": 0}
 
     # -------------------------------------------------------------- snapshot
     async def _snapshot(self) -> dict[str, Any]:
-        now = _now_ms()
+        now = self._lab_now()
         txns_out = []
         for txn in list(self.txns.values())[-120:][::-1]:
             net = self.networks[txn["network"]]
@@ -1163,6 +1334,10 @@ class Engine:
         events_out = list(reversed(self.events[-200:]))
         return {
             "now_ms": now,
+            "lab_now_ms": now,
+            "clock_label": format_lab_clock(now),
+            "speed": self.clock.speed,
+            "speeds": list(SPEEDS),
             "networks": nets_out,
             "upstreams": servers_out,
             "transactions": txns_out,

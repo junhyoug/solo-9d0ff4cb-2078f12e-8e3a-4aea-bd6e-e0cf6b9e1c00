@@ -23,6 +23,21 @@
 
 <main class="layout">
   <section class="panel controls">
+    <div class="speed-block">
+      <div class="speed-head">
+        <h2>演练倍速</h2>
+        <span id="lab-clock" class="lab-clock" title="演练时钟（按倍速推进，事件与倒计时统一使用）">演练时钟 00:00:00.000 · 1×</span>
+      </div>
+      <div class="speed-switch" id="speed-switch" role="group" aria-label="演练倍速切换">
+        <button type="button" class="speed-btn active" data-speed="1" aria-pressed="true">1×</button>
+        <button type="button" class="speed-btn" data-speed="2" aria-pressed="false">2×</button>
+        <button type="button" class="speed-btn" data-speed="4" aria-pressed="false">4×</button>
+      </div>
+      <p class="hint">超时与上游预约 OFFER 都按演练时钟计时；多笔在途时可随时切换。切换时时钟连续，已有预约的演练到期时刻不变，剩余实际等待随倍速缩短；配置的超时与应答延迟毫秒值保持不变。报文仍经回环 UDP 真实收发。重置恢复 1×。</p>
+    </div>
+
+    <div class="divider"></div>
+
     <h2>发一笔请求</h2>
     <form id="request-form" class="form">
       <div class="row">
@@ -63,7 +78,7 @@
     <div class="divider"></div>
     <div class="actions wide">
       <button type="button" id="reset-btn" class="ghost danger">重置演练</button>
-      <span class="hint">重置会清空事务、事件、租约、路由与延迟。</span>
+      <span class="hint">重置会清空事务、事件、租约、路由与延迟，倍速恢复 1×，上一轮预约全部取消。</span>
     </div>
   </section>
 

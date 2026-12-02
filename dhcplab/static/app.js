@@ -7,12 +7,33 @@ const state = {
   delayDrafts: new Map(),
   routedFor: null, // network id -> signature of last rendered selects
   lastMsg: null,
+  speedBusy: false,
+  // Lab-clock anchor from the latest snapshot; the 100ms tick extrapolates
+  // lab time locally between 700ms polls so the countdown moves smoothly.
+  clock: { labMs: 0, speed: 1, recvPerf: 0 },
 };
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function formatLabClock(ms) {
+  const total = Math.max(0, Math.floor(Number(ms) || 0));
+  const h = Math.floor(total / 3_600_000);
+  const m = Math.floor((total % 3_600_000) / 60_000);
+  const s = Math.floor((total % 60_000) / 1000);
+  const milli = total % 1000;
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  return `${pad(h)}:${pad(m)}:${pad(s)}.${pad(milli, 3)}`;
+}
+
+// Estimate the current drill instant from the last server snapshot.
+function labNowEstimate() {
+  const c = state.clock;
+  if (!c.recvPerf) return c.labMs;
+  return c.labMs + (performance.now() - c.recvPerf) * c.speed;
+}
 
 async function api(path, body) {
   const opts = { headers: { "Content-Type": "application/json" } };
@@ -59,6 +80,7 @@ async function refresh() {
 
 function render(data) {
   $("#stamp").textContent = "刷新 " + new Date().toLocaleTimeString("zh-CN");
+  renderSpeed(data);
   renderNetChecks(data);
   renderDelays(data);
   renderTopology(data);
@@ -67,6 +89,63 @@ function render(data) {
   renderReceived(data);
   renderEvents(data);
 }
+
+// ---- drill speed / lab clock ---------------------------------------------
+function renderSpeed(data) {
+  const speed = Number(data.speed) === 2 || Number(data.speed) === 4 ? Number(data.speed) : 1;
+  state.clock = {
+    labMs: Number(data.lab_now_ms) || 0,
+    speed,
+    recvPerf: performance.now(),
+  };
+  document.querySelectorAll(".speed-btn").forEach((btn) => {
+    const active = Number(btn.dataset.speed) === speed;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
+async function setSpeed(speed) {
+  if (state.speedBusy) return;
+  state.speedBusy = true;
+  document.querySelectorAll(".speed-btn").forEach((b) => (b.disabled = true));
+  try {
+    const r = await api("/api/speed", { speed });
+    flash(
+      r.changed
+        ? `演练倍速已切换为 ${speed}×：时钟连续，在途预约的演练到期时刻不变，实际等待按 ${speed}× 缩短`
+        : `当前已是 ${speed}×`,
+      "ok"
+    );
+    await refresh();
+  } catch (err) {
+    flash(err.message, "err");
+    refresh();
+  } finally {
+    state.speedBusy = false;
+    document.querySelectorAll(".speed-btn").forEach((b) => (b.disabled = false));
+  }
+}
+
+document.querySelectorAll(".speed-btn").forEach((btn) => {
+  btn.addEventListener("click", () => setSpeed(Number(btn.dataset.speed)));
+});
+
+// 100ms local tick: smooth drill-clock readout and countdown interpolation.
+setInterval(() => {
+  const lab = labNowEstimate();
+  const clockEl = $("#lab-clock");
+  if (clockEl) {
+    clockEl.textContent = `演练时钟 ${formatLabClock(lab)} · ${state.clock.speed}×`;
+  }
+  document.querySelectorAll("#txn-body td.remaining").forEach((td) => {
+    const deadline = Number(td.dataset.deadline);
+    if (!Number.isFinite(deadline)) return;
+    const rem = Math.max(0, deadline - lab);
+    td.textContent = `${Math.round(rem)} ms`;
+    td.classList.toggle("urgent", rem <= 300);
+  });
+}, 100);
 
 // ---- network checkboxes (rendered once, preserved selection) -------------
 function renderNetChecks(data) {
@@ -266,6 +345,10 @@ function renderTransactions(data) {
     } else if (t.sent_to.upstream_id !== t.route_now.upstream_id) {
       pin = `<span class="pin-note">路由已变，本笔仍归 ${esc(t.sent_to.label)}</span>`;
     }
+    const remainCell =
+      t.state === "pending"
+        ? `<td class="num remaining" data-deadline="${t.deadline_ms}">${Math.max(0, t.remaining_ms)} ms</td>`
+        : `<td class="num">—</td>`;
     return `
       <tr class="state-${t.state}">
         <td>${esc(t.id)}<br><span class="muted">${esc(t.batch)}</span></td>
@@ -278,7 +361,7 @@ function renderTransactions(data) {
         </td>
         <td>${result}</td>
         <td class="num">${t.late_discards ? `<span class="pill late">${t.late_discards}</span>` : "—"}</td>
-        <td class="num">${t.state === "pending" ? Math.max(0, t.remaining_ms) + " ms" : "—"}</td>
+        ${remainCell}
       </tr>`;
   });
   if (!rows.length) {
@@ -396,8 +479,14 @@ $("#reset-btn").addEventListener("click", async () => {
   try {
     await api("/api/reset", {});
     state.delayDrafts.clear();
+    state.clock = { labMs: 0, speed: 1, recvPerf: performance.now() };
+    document.querySelectorAll(".speed-btn").forEach((b) => {
+      const active = Number(b.dataset.speed) === 1;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    });
     $("#request-form").xid.value = "";
-    flash("已重置", "ok");
+    flash("已重置：倍速恢复 1×，上一轮预约已取消", "ok");
     refresh();
   } catch (err) {
     flash(err.message, "err");
